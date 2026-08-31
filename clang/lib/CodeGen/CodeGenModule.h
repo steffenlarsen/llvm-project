@@ -21,8 +21,10 @@
 #include "clang/AST/DeclCXX.h"
 #include "clang/AST/DeclObjC.h"
 #include "clang/AST/DeclOpenMP.h"
+#include "clang/AST/DeclTemplate.h"
 #include "clang/AST/GlobalDecl.h"
 #include "clang/AST/Mangle.h"
+#include "clang/AST/MultiTargetContext.h"
 #include "clang/Basic/ABI.h"
 #include "clang/Basic/LangOptions.h"
 #include "clang/Basic/NoSanitizeList.h"
@@ -362,6 +364,11 @@ private:
   llvm::Module &TheModule;
   DiagnosticsEngine &Diags;
   const TargetInfo &Target;
+
+  /// The Decl::TargetVariant this CodeGenModule emits for, captured from
+  /// the ASTContext's ambient variant at construction.
+  const unsigned TargetVariant;
+
   std::unique_ptr<CGCXXABI> ABI;
   llvm::LLVMContext &VMContext;
   std::string ModuleNameHash;
@@ -910,6 +917,9 @@ public:
     return TheModule.getDataLayout();
   }
   const TargetInfo &getTarget() const { return Target; }
+
+  /// The Decl::TargetVariant this CodeGenModule emits for.
+  unsigned getTargetVariant() const { return TargetVariant; }
   const llvm::Triple &getTriple() const { return Target.getTriple(); }
   bool supportsCOMDAT() const;
   void maybeSetTrivialComdat(const Decl &D, llvm::GlobalObject &GO);
@@ -2195,6 +2205,125 @@ private:
   /// \return the function that registers the binary with the runtime, or null
   /// if the binary could not be read.
   llvm::Function *embedSYCLDeviceBinary();
+
+  /// The first diagnostic, by location and ID, of each instantiation this
+  /// target was asked to emit that did not compile for it.
+  llvm::DenseSet<std::pair<unsigned, unsigned>> ReportedFailedInstantiations;
+  /// Reports \p Failed, what instantiating a function for this target did,
+  /// unless an instantiation for it reported the same already.
+  void reportFailedInstantiation(ArrayRef<PartialDiagnosticAt> Failed);
+  /// Reports the failed instantiations for this target that its code calls
+  /// although they have no definition for it.
+  void reportCalledFailedInstantiations();
+
+  /// Whether \p D belongs to the target this CodeGenModule is emitting for.
+  /// A combined multi-target frontend runs one CodeGenModule per
+  /// Decl::TargetVariant over the same shared AST. A decl tagged for another
+  /// target, or one a merge pass proved redundant, would otherwise reach
+  /// emission here too and collide by mangled name with its sibling.
+  bool shouldEmitForTargetVariant(const Decl *D) const {
+    if (LLVM_LIKELY(!clang::AllowTargetVariantDecls))
+      return true;
+    bool Emit = shouldEmitForTargetVariantImpl(D);
+    if (LLVM_UNLIKELY(Context.hasMultiTarget() &&
+                      Context.getMultiTarget().verifiesTargetMembers()))
+      checkTargetMember(D, Emit);
+    return Emit;
+  }
+  bool shouldEmitForTargetVariantImpl(const Decl *D) const;
+  /// Whether \p D is device code in the host's host code, not keyed by a
+  /// device, instantiated from a pattern every target shares.
+  bool isUnkeyedHostsHostCode(const Decl *D) const;
+  /// Whether \p D is this target's counterpart of its entity, if it has
+  /// counterparts.
+  std::optional<bool> isThisTargetsMember(const Decl *D) const;
+  /// Whether \p D, which has no counterparts, is emitted for this target.
+  bool shouldEmitByTargetRules(const Decl *D) const;
+
+  /// Notes \p D, a definition this target may emit, for
+  /// -multi-target-verify-members.
+  void checkTargetMember(const Decl *D, bool Emit) const;
+  /// Notes that this target emits \p D's definition.
+  void checkEmittedTargetMember(const Decl *D) const;
+  /// The rule of shouldEmitForTargetVariantImpl that decides for \p D.
+  StringRef getTargetVariantRule(const Decl *D) const;
+  /// Definitions of declarations with counterparts that may and that do
+  /// define a symbol of this target.
+  mutable llvm::SetVector<const Decl *> TargetSymbolClaims;
+  mutable llvm::SetVector<const Decl *> TargetSymbolBodies;
+  /// Reports each symbol this target defines that a counterpart's
+  /// definition may define too, so that which defines it is a matter of
+  /// order.
+  void reportTargetMemberTies();
+
+  /// Whether \p D is a specialization, or a member of one, whose template
+  /// arguments name a class merged away as TargetVariantRedundant, or another
+  /// target's copy of a class whose layout differs between targets.
+  bool isInstantiatedOverRedundantClass(const Decl *D) const;
+
+  /// Whether \p D is a static data member of another target's copy of a
+  /// class, or of a specialization of one of a class template, where this
+  /// target's own copy declares it.
+  bool isMemberOfOtherTargetsCopy(const Decl *D) const;
+
+  /// Reports \p D if it is part of a declaration analysed once for every
+  /// target although this target means something else by it.
+  void diagnoseKeptShared(const Decl *D);
+  llvm::SmallPtrSet<const Decl *, 4> DiagnosedKeptShared;
+
+  /// Whether \p D is a specialization, or a member of one, where this target
+  /// uses another one of the same arguments because only some targets declare
+  /// an explicit specialization for them.
+  bool isReplacedByTargetExplicitSpecialization(const Decl *D) const;
+
+  /// Whether \p D is a specialization of a template keyed by another target,
+  /// or a member of one.
+  bool isMemberOfOtherTargetsKeyedSpecialization(const Decl *D) const;
+
+  /// This target's counterpart of \p GD's declaration, mangled as \p GD
+  /// is, where that declaration is another target's.
+  GlobalDecl getThisTargetsMember(GlobalDecl GD);
+
+  /// Whether \p D is a specialization of another device target's copy of a
+  /// function template, which stands for no other target.
+  bool isSpecializationOfOtherDeviceCopy(const Decl *D) const {
+    const auto *FD = dyn_cast<FunctionDecl>(D);
+    if (!FD)
+      return false;
+    // A member instantiated from a copy of a class template is that copy's
+    // code, whichever copy's specialization it is a member of.
+    const Decl *Copy = FD->getPrimaryTemplate();
+    if (Copy && cast<FunctionTemplateDecl>(Copy)->isChainedTargetCopy() &&
+        !Context.getMultiTarget().getEffectiveTargetInstantiationKey(FD))
+      return false;
+    // A member of a local class, e.g. a lambda's call operator, of a
+    // specialization made for this target is this target's code.
+    if (!Copy || !Copy->getTargetVariant())
+      if (const auto *RD = dyn_cast<CXXRecordDecl>(FD->getDeclContext());
+          RD && RD->isLocalClass() &&
+          Context.getMultiTarget().getEffectiveTargetInstantiationKey(FD) &&
+          Context.getMultiTarget().getTargetInstantiationTargets(FD).contains(
+              TargetVariant))
+        return false;
+    if (!Copy || !Copy->getTargetVariant())
+      if (const FunctionDecl *Pattern = FD->getTemplateInstantiationPattern())
+        if (const auto *Class = dyn_cast<CXXRecordDecl>(Pattern->getDeclContext());
+            Class && Class->getTargetVariant())
+          Copy = Class->getDescribedClassTemplate()
+                     ? static_cast<const Decl *>(
+                           Class->getDescribedClassTemplate())
+                     : Class;
+    if (!Copy || !Copy->getTargetVariant() ||
+        Copy->isRedundantTargetVariant() || Copy->isCopyFor(TargetVariant))
+      return false;
+    if (Context.isCopyForDevice(Copy))
+      return true;
+    // The host's copy's specializations are the host's where this target has
+    // a copy of its own.
+    return Context.isDeviceVariant(TargetVariant) &&
+           Context.getMultiTarget().getCopyFor(cast<NamedDecl>(Copy),
+                                               TargetVariant) != nullptr;
+  }
 
   /// Determine whether the definition must be emitted; if this returns \c
   /// false, the definition can be emitted lazily if it's used.

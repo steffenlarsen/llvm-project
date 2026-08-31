@@ -32,6 +32,7 @@
 #include "clang/AST/Expr.h"
 #include "clang/AST/InferAlloc.h"
 #include "clang/AST/MatrixUtils.h"
+#include "clang/AST/MultiTargetContext.h"
 #include "clang/AST/NSAPI.h"
 #include "clang/AST/ParentMapContext.h"
 #include "clang/AST/StmtVisitor.h"
@@ -1970,6 +1971,97 @@ CodeGenFunction::tryEmitAsConstant(const DeclRefExpr *RefExpr) {
   }
   if (CEK == CodeGenUtils::CEK_None)
     return ConstantEmission();
+
+  // Code this target emits can name another target's counterpart of a
+  // constant, e.g. a member of the primary's copy of a class or the copy of a
+  // constant defined in one arm of an #if. Each target evaluates its own.
+  // Where Value is this target's own, the rules below must not pick another.
+  bool IsOwn = false;
+  if (LLVM_UNLIKELY(getContext().hasMultiTarget()) &&
+      CEK != CodeGenUtils::CEK_AsReferenceOnly) {
+    const MultiTargetContext &MT = getContext().getMultiTarget();
+    const auto *Own = dyn_cast_or_null<ValueDecl>(
+        MT.getTargetMember(Value, CGM.getTargetVariant()));
+    IsOwn = Own && MT.isSameTargetMember(Own, Value);
+    if (Own && !IsOwn) {
+      Expr::EvalResult OwnResult;
+      if (const auto *ECD = dyn_cast<EnumConstantDecl>(Own))
+        OwnResult.Val = APValue(ECD->getInitVal());
+      else if (const auto *VD = dyn_cast<VarDecl>(Own);
+               !VD || !VD->getAnyInitializer() ||
+               !VD->getAnyInitializer()->EvaluateAsRValue(OwnResult,
+                                                          getContext()) ||
+               OwnResult.HasSideEffects)
+        Own = nullptr;
+      if (Own)
+        return ConstantEmission::forValue(ConstantEmitter(*this).emitAbstract(
+            RefExpr->getLocation(), OwnResult.Val,
+            RefExpr->getType().getUnqualifiedType()));
+    }
+  }
+
+  // Value's owning class can differ per target. An explicit specialization
+  // whose body differs per target, e.g. through an #if on the architecture,
+  // is widened into several complete, target-tagged CXXRecordDecl redecls.
+  // Sema's one shared lookup binds RefExpr to whichever redecl's member
+  // resolved first, which is wrong for every other target. So evaluate the
+  // same-named member of the redecl for the target being emitted instead.
+  if (const auto *VD = dyn_cast<VarDecl>(Value); VD && !IsOwn) {
+    if (const auto *Owner =
+            dyn_cast_or_null<CXXRecordDecl>(VD->getDeclContext())) {
+      if (LLVM_UNLIKELY(Owner->getTargetVariant()) &&
+          !Owner->isCopyFor(CGM.getTargetVariant())) {
+        const CXXRecordDecl *Sibling =
+            Owner->getDefinitionForTargetVariant(CGM.getTargetVariant());
+        if (Sibling != Owner) {
+          for (const Decl *D : Sibling->decls()) {
+            const auto *SiblingVD = dyn_cast<VarDecl>(D);
+            if (!SiblingVD || SiblingVD->getDeclName() != VD->getDeclName())
+              continue;
+            if (const Expr *SiblingInit = SiblingVD->getAnyInitializer()) {
+              Expr::EvalResult SiblingResult;
+              if (SiblingInit->EvaluateAsRValue(SiblingResult, getContext()) &&
+                  !SiblingResult.HasSideEffects) {
+                llvm::Constant *C = ConstantEmitter(*this).emitAbstract(
+                    RefExpr->getLocation(), SiblingResult.Val,
+                    RefExpr->getType().getUnqualifiedType());
+                return ConstantEmission::forValue(C);
+              }
+            }
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  // Code compiled once for every target can name another target's copy of a
+  // constant whose definition differs between them, e.g. one defined in each
+  // arm of an #if on the architecture. Each target evaluates its own copy.
+  if (LLVM_UNLIKELY(Value->getTargetVariant()) && !IsOwn &&
+      CEK != CodeGenUtils::CEK_AsReferenceOnly &&
+      !Value->isCopyFor(CGM.getTargetVariant()) &&
+      getContext().getMultiTarget().isTargetDivergentSource(Value)) {
+    SmallVector<const NamedDecl *, 4> Copies;
+    getContext().getMultiTarget().getTargetCopies(Value, Copies);
+    for (const NamedDecl *Copy : Copies) {
+      if (!Copy->isCopyFor(CGM.getTargetVariant()))
+        continue;
+      Expr::EvalResult CopyResult;
+      if (const auto *ECD = dyn_cast<EnumConstantDecl>(Copy))
+        CopyResult.Val = APValue(ECD->getInitVal());
+      else if (const Expr *CopyInit =
+                   cast<VarDecl>(Copy)->getAnyInitializer();
+               !CopyInit ||
+               !CopyInit->EvaluateAsRValue(CopyResult, getContext()) ||
+               CopyResult.HasSideEffects)
+        break;
+      llvm::Constant *C = ConstantEmitter(*this).emitAbstract(
+          RefExpr->getLocation(), CopyResult.Val,
+          RefExpr->getType().getUnqualifiedType());
+      return ConstantEmission::forValue(C);
+    }
+  }
 
   Expr::EvalResult result;
   bool resultIsReference;
@@ -6486,13 +6578,19 @@ LValue CodeGenFunction::EmitCastLValue(const CastExpr *E) {
                           CGM.getTBAAInfoForSubobject(LV, E->getType()));
   }
   case CK_LValueBitCast: {
-    // This must be a reinterpret_cast (or c-style equivalent).
-    const auto *CE = cast<ExplicitCastExpr>(E);
-
-    CGM.EmitExplicitCastExprType(CE, this);
-    LValue LV = EmitLValue(E->getSubExpr());
-    Address V = LV.getAddress().withElementType(
-        ConvertTypeForMem(CE->getTypeAsWritten()->getPointeeType()));
+    // This is a reinterpret_cast (or c-style equivalent), or views an object
+    // as another target's specialization of its class.
+    LValue LV;
+    Address V = Address::invalid();
+    if (const auto *CE = dyn_cast<ExplicitCastExpr>(E)) {
+      CGM.EmitExplicitCastExprType(CE, this);
+      LV = EmitLValue(E->getSubExpr());
+      V = LV.getAddress().withElementType(
+          ConvertTypeForMem(CE->getTypeAsWritten()->getPointeeType()));
+    } else {
+      LV = EmitLValue(E->getSubExpr());
+      V = LV.getAddress().withElementType(ConvertTypeForMem(E->getType()));
+    }
 
     if (SanOpts.has(SanitizerKind::CFIUnrelatedCast))
       EmitVTablePtrCheckForCast(E->getType(), V,
@@ -6640,6 +6738,21 @@ RValue CodeGenFunction::EmitRValueForField(LValue LV,
 RValue CodeGenFunction::EmitCallExpr(const CallExpr *E,
                                      ReturnValueSlot ReturnValue,
                                      llvm::CallBase **CallOrInvoke) {
+  // An HD-context CUDA/HIP overload pick can depend on the ambient
+  // CUDAIsDevice value of Sema's single shared pass. Substitute the whole,
+  // independently argument-converted CallExpr for this CodeGenModule's side.
+  // The two sides may disagree on argument conversions and static type, not
+  // just on which FunctionDecl to call.
+  if (const auto *Dual =
+          getContext().hasMultiTarget()
+              ? getContext().getMultiTarget().getCUDADualSideCall(E)
+              : nullptr) {
+    const CallExpr *Sub =
+        getLangOpts().CUDAIsDevice ? Dual->DeviceCall : Dual->HostCall;
+    if (Sub != E)
+      return EmitCallExpr(Sub, ReturnValue, CallOrInvoke);
+  }
+
   llvm::CallBase *CallOrInvokeStorage;
   if (!CallOrInvoke) {
     CallOrInvoke = &CallOrInvokeStorage;
